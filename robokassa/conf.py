@@ -31,5 +31,8 @@ if TEST_MODE:
         'https://auth.robokassa.ru/Merchant/Recurring'
     )
 
-# список пользовательских параметров ("shp" к ним приписывать не нужно)
+# список пользовательских параметров (префикс Shp_ добавляется автоматически по документации)
 EXTRA_PARAMS = sorted(getattr(settings, 'ROBOKASSA_EXTRA_PARAMS', []))
+
+# префикс пользовательских параметров в запросе и подписи (документация: Shp_)
+SHP_PREFIX = getattr(settings, 'ROBOKASSA_SHP_PREFIX', 'Shp_')
