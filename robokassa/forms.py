@@ -6,31 +6,67 @@ from decimal import Decimal
 from urllib.parse import urlencode, quote_plus
 from django import forms
 
-from robokassa.conf import LOGIN, PASSWORD1, PASSWORD2, TEST_MODE, STRICT_CHECK, FORM_TARGET, RECUR_FORM_TARGET, EXTRA_PARAMS
+from robokassa.conf import (
+    LOGIN, PASSWORD1, PASSWORD2, TEST_MODE, STRICT_CHECK,
+    FORM_TARGET, RECUR_FORM_TARGET, EXTRA_PARAMS, SHP_PREFIX,
+)
 from robokassa.models import SuccessNotification
+
+
+# Устаревший префикс (без подчёркивания), для fallback при приёме callback'ов
+SHP_LEGACY_PREFIX = 'shp'
+
+
+def _shp_field_name(key):
+    """Имя поля пользовательского параметра (по документации Shp_key)."""
+    return SHP_PREFIX + key
+
+
+def _shp_legacy_field_name(key):
+    """Устаревшее имя поля (shp + key) для обратной совместимости при приёме."""
+    return SHP_LEGACY_PREFIX + key
 
 
 class BaseRobokassaForm(forms.Form):
     def __init__(self, *args, **kwargs):
         super(BaseRobokassaForm, self).__init__(*args, **kwargs)
-        # создаем дополнительные поля
         for key in EXTRA_PARAMS:
-            self.fields['shp'+key] = forms.CharField(required=False)
+            name = _shp_field_name(key)
+            self.fields[name] = forms.CharField(required=False)
             if 'initial' in kwargs:
-                self.fields['shp'+key].initial = kwargs['initial'].get(key, 'None')
+                self.fields[name].initial = kwargs['initial'].get(key, 'None')
+            # Fallback: поле со старым именем (shpparam1), чтобы принимать callback'и от старых оплат
+            legacy_name = _shp_legacy_field_name(key)
+            if legacy_name != name:
+                self.fields[legacy_name] = forms.CharField(required=False)
 
     def _append_extra_part(self, standard_part, value_func):
-        extra_part = ":".join(["%s=%s" % ('shp'+key, value_func('shp' + key)) for key in EXTRA_PARAMS])
+        extra_part = ":".join(
+            ["%s=%s" % (_shp_field_name(key), value_func(_shp_field_name(key)))
+             for key in EXTRA_PARAMS]
+        )
         if extra_part:
             return ':'.join([standard_part, extra_part])
         return standard_part
 
     def extra_params(self):
+        """Словарь пользовательских параметров (значение — из нового или устаревшего поля)."""
         extra = {}
         for param in EXTRA_PARAMS:
-            if ('shp'+param) in self.cleaned_data:
-                extra[param] = self.cleaned_data['shp'+param]
+            val = self.cleaned_data.get(_shp_field_name(param)) or self.cleaned_data.get(_shp_legacy_field_name(param))
+            if val is not None:
+                extra[param] = val
         return extra
+
+    def _get_shp_param_for_signature(self, key):
+        """Для приёма: имя параметра и значение, как пришли в запросе (новый или устаревший формат)."""
+        canonical = _shp_field_name(key)
+        legacy = _shp_legacy_field_name(key)
+        if self.data.get(canonical) is not None:
+            return (canonical, self.cleaned_data.get(canonical))
+        if self.data.get(legacy) is not None:
+            return (legacy, self.cleaned_data.get(legacy))
+        return (None, None)
 
     def _get_signature(self):
         return md5(self._get_signature_string().encode('utf-8')).hexdigest().upper()
@@ -46,8 +82,8 @@ class RobokassaForm(BaseRobokassaForm):
     OutSum = forms.DecimalField(min_value=0, max_digits=20, decimal_places=2, required=False)
     # Номер счета в магазине. Необязательный параметр, но мы настоятельно рекомендуем его использовать. Значение этого параметра должно быть уникальным для каждой оплаты.
     InvId = forms.IntegerField(min_value=0, required=False)
-    # описание покупки
-    Description = forms.CharField(max_length=1000, required=False)
+    # описание покупки (до 100 символов по документации)
+    Description = forms.CharField(max_length=100, required=False)
     # контрольная сумма MD5
     SignatureValue = forms.CharField(max_length=32)
     # предлагаемая валюта платежа
@@ -56,21 +92,39 @@ class RobokassaForm(BaseRobokassaForm):
     Culture = forms.CharField(max_length=10, required=False)
     # e-mail пользователя
     Email = forms.CharField(max_length=100, required=False)
+    # Кодировка (по умолчанию UTF-8)
+    Encoding = forms.CharField(max_length=20, required=False)
     # Рекуррентный платеж
     Recurring = forms.CharField(max_length=10, required=False)
-    # Товарные позиции
+    # Товарные позиции (фискальные данные JSON, URL-encoded)
     Receipt = forms.CharField(max_length=2000, required=False)
+    # Крайний срок оплаты ISO 8601 (YYYY-MM-DDThh:mm)
+    ExpirationDate = forms.CharField(max_length=30, required=False)
+    # Признак холда (true — поэтапная оплата)
+    StepByStep = forms.CharField(max_length=10, required=False)
+    # Доп. серверный callback
+    ResultUrl2 = forms.URLField(required=False)
+    # Доп. адрес возврата при успехе
+    SuccessUrl2 = forms.URLField(required=False)
+    # Метод запроса к SuccessUrl2 (GET или POST)
+    SuccessUrl2Method = forms.CharField(max_length=10, required=False)
+    # Доп. адрес возврата при ошибке
+    FailUrl2 = forms.URLField(required=False)
+    # Метод запроса к FailUrl2 (GET или POST)
+    FailUrl2Method = forms.CharField(max_length=10, required=False)
+    # Токен сохранённой карты
+    Token = forms.CharField(max_length=500, required=False)
+    # Предлагаемые способы оплаты (один или несколько через запятую)
+    PaymentMethods = forms.CharField(max_length=500, required=False)
     # Параметр с URL'ом, на который форма должны быть отправлена.
-    # Может пригодиться для использования в шаблоне.
     target = FORM_TARGET
 
     def __init__(self, *args, **kwargs):
-
         super(RobokassaForm, self).__init__(*args, **kwargs)
 
         if TEST_MODE is True:
-            self.fields['isTest'] = forms.BooleanField(required=False)
-            self.fields['isTest'].initial = 1
+            self.fields['IsTest'] = forms.CharField(max_length=5, required=False)
+            self.fields['IsTest'].initial = '1'
 
         # скрытый виджет по умолчанию
         for field in self.fields:
@@ -118,22 +172,40 @@ class RobokassaForm(BaseRobokassaForm):
 
     def _get_signature_string(self):
         def _val(name):
-            value = self.initial[name] if name in self.initial else self.fields[name].initial
+            if name in self.initial:
+                value = self.initial[name]
+            elif name in self.fields:
+                value = self.fields[name].initial
+            else:
+                return ''
             if value is None:
                 return ''
             return str(value)
 
         hash_string_array = [_val('MerchantLogin'), _val('OutSum'), _val('InvId')]
 
-#         if _val('UserIP'):
-#             hash_string_array.append(_val('UserIP'))
+        # Модификаторы в строгом порядке по документации
         if _val('Receipt'):
             hash_string_array.append(_val('Receipt'))
+        if _val('StepByStep'):
+            hash_string_array.append(_val('StepByStep'))
+        if _val('ResultUrl2'):
+            hash_string_array.append(_val('ResultUrl2'))
+        if _val('SuccessUrl2'):
+            hash_string_array.append(_val('SuccessUrl2'))
+        if _val('SuccessUrl2Method'):
+            hash_string_array.append(_val('SuccessUrl2Method'))
+        if _val('FailUrl2'):
+            hash_string_array.append(_val('FailUrl2'))
+        if _val('FailUrl2Method'):
+            hash_string_array.append(_val('FailUrl2Method'))
+        if _val('Token'):
+            hash_string_array.append(_val('Token'))
 
         hash_string_array.append(PASSWORD1)
 
         for key in EXTRA_PARAMS:
-            hash_string_array.append(f"shp{key}={_val('shp' + key)}")
+            hash_string_array.append(f"{_shp_field_name(key)}={_val(_shp_field_name(key))}")
 
         return ':'.join(hash_string_array)
 
@@ -168,8 +240,8 @@ class RobokassaRecurringForm(BaseRobokassaForm):
         super(RobokassaRecurringForm, self).__init__(*args, **kwargs)
 
         if TEST_MODE is True:
-            self.fields['isTest'] = forms.BooleanField(required=False)
-            self.fields['isTest'].initial = 1
+            self.fields['IsTest'] = forms.CharField(max_length=5, required=False)
+            self.fields['IsTest'].initial = '1'
 
         # скрытый виджет по умолчанию
         for field in self.fields:
@@ -224,15 +296,13 @@ class RobokassaRecurringForm(BaseRobokassaForm):
 
         hash_string_array = [_val('MerchantLogin'), _val('OutSum'), _val('InvoiceID')]
 
-#         if _val('UserIP'):
-#             hash_string_array.append(_val('UserIP'))
         if _val('Receipt'):
             hash_string_array.append(_val('Receipt'))
 
         hash_string_array.append(PASSWORD1)
 
         for key in EXTRA_PARAMS:
-            hash_string_array.append(f"shp{key}={_val('shp' + key)}")
+            hash_string_array.append(f"{_shp_field_name(key)}={_val(_shp_field_name(key))}")
 
         return ':'.join(hash_string_array)
 
@@ -260,7 +330,9 @@ class ResultURLForm(BaseRobokassaForm):
         hash_string_array.append(PASSWORD2)
 
         for key in EXTRA_PARAMS:
-            hash_string_array.append(f"shp{key}={_val('shp' + key)}")
+            param_name, param_val = self._get_shp_param_for_signature(key)
+            if param_name and param_val is not None:
+                hash_string_array.append(f"{param_name}={param_val}")
 
         return ':'.join(hash_string_array)
 
@@ -277,7 +349,9 @@ class _RedirectPageForm(ResultURLForm):
         hash_string_array.append(PASSWORD1)
 
         for key in EXTRA_PARAMS:
-            hash_string_array.append(f"shp{key}={_val('shp' + key)}")
+            param_name, param_val = self._get_shp_param_for_signature(key)
+            if param_name and param_val is not None:
+                hash_string_array.append(f"{param_name}={param_val}")
 
         return ':'.join(hash_string_array)
 

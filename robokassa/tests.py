@@ -11,7 +11,7 @@ from robokassa.forms import (
     SuccessRedirectForm,
     FailRedirectForm,
 )
-from robokassa.conf import LOGIN, PASSWORD1, PASSWORD2, FORM_TARGET
+from robokassa.conf import LOGIN, PASSWORD1, PASSWORD2, FORM_TARGET, SHP_PREFIX
 from robokassa.models import SuccessNotification
 from robokassa.signals import result_received
 from robokassa import views
@@ -28,14 +28,14 @@ class RobokassaFormTest(TestCase):
         })
 
     def testSignature(self):
-        self.assertEqual(self.form._get_signature_string(),
-                         '%s:100.0:58:%s:shpparam1=None:shpparam2=None' % (LOGIN, PASSWORD1))
+        expected = f'{LOGIN}:100.0:58:{PASSWORD1}:{SHP_PREFIX}param1=None:{SHP_PREFIX}param2=None'
+        self.assertEqual(self.form._get_signature_string(), expected)
         self.assertEqual(len(self.form.fields['SignatureValue'].initial), 32)
 
     def testSignatureMissingParams(self):
-        form = RobokassaForm(initial = {'InvId': 5})
-        self.assertEqual(form._get_signature_string(),
-                         '%s::5:%s:shpparam1=None:shpparam2=None' % (LOGIN, PASSWORD1))
+        form = RobokassaForm(initial={'InvId': 5})
+        expected = f'{LOGIN}::5:{PASSWORD1}:{SHP_PREFIX}param1=None:{SHP_PREFIX}param2=None'
+        self.assertEqual(form._get_signature_string(), expected)
 
     def testRedirectUrl(self):
         url = self.form.get_redirect_url()
@@ -46,8 +46,8 @@ class RobokassaFormTest(TestCase):
         self.assertEqual(qs.get('OutSum'), ['100.0'])
         self.assertEqual(qs.get('InvId'), ['58'])
         self.assertEqual(qs.get('SignatureValue'), [self.form.fields['SignatureValue'].initial])
-        self.assertIn('shpparam1', qs)
-        self.assertIn('shpparam2', qs)
+        self.assertIn(f'{SHP_PREFIX}param1', qs)
+        self.assertIn(f'{SHP_PREFIX}param2', qs)
 
 
 class RobokassaFormExtraTest(TestCase):
@@ -56,56 +56,72 @@ class RobokassaFormExtraTest(TestCase):
             'InvId': 58,
             'OutSum': 100,
             'param1': 'value1',
-            'param2': 'value2'
+            'param2': 'value2',
         })
-        self.assertEqual(form._get_signature_string(),
-                         '%s:100:58:%s:shpparam1=value1:shpparam2=value2' % (LOGIN, PASSWORD1))
+        expected = f'{LOGIN}:100:58:{PASSWORD1}:{SHP_PREFIX}param1=value1:{SHP_PREFIX}param2=value2'
+        self.assertEqual(form._get_signature_string(), expected)
 
 
 class ResultURLTest(DjangoTestCase):
 
     def testFormExtra(self):
+        shp1, shp2 = f'{SHP_PREFIX}param1', f'{SHP_PREFIX}param2'
         form = ResultURLForm({
             'OutSum': '100',
             'InvId': '58',
-            'SignatureValue': 'B2111A06F6B7A1E090D38367BF7032D9',
-            'shpparam1': 'Vasia',
-            'shpparam2': 'None',
+            'SignatureValue': '228416FCCEF741A9297AAEC2D23C7D99',
+            shp1: 'Vasia',
+            shp2: 'None',
         })
-        self.assertTrue(form.is_valid())
+        self.assertTrue(form.is_valid(), form.errors)
         self.assertEqual(form._get_signature_string(),
-                         '100:58:%s:shpparam1=Vasia:shpparam2=None' % (PASSWORD2))
+                         f'100:58:{PASSWORD2}:{shp1}=Vasia:{shp2}=None')
         self.assertEqual(form.extra_params(), {'param1': 'Vasia', 'param2': 'None'})
 
 
     def testFormValid(self):
-
+        shp1, shp2 = f'{SHP_PREFIX}param1', f'{SHP_PREFIX}param2'
         self.assertTrue(ResultURLForm({
             'OutSum': '100',
             'InvId': '58',
-            'SignatureValue': '877D3BAF8381F70E56638C3BC82580C5',
-            'shpparam1': 'None',
-            'shpparam2': 'None',
+            'SignatureValue': '8F13FA6C7796357AD92520A3F3FA6ABE',
+            shp1: 'None',
+            shp2: 'None',
         }).is_valid())
 
         self.assertFalse(ResultURLForm({
             'OutSum': '101',
             'InvId': '58',
-            'SignatureValue': '877D3BAF8381F70E56638C3BC82580C5',
-            'shpparam1': 'None',
-            'shpparam2': 'None',
+            'SignatureValue': '8F13FA6C7796357AD92520A3F3FA6ABE',
+            shp1: 'None',
+            shp2: 'None',
         }).is_valid())
 
         self.assertFalse(ResultURLForm({
             'OutSum': '100',
             'InvId': '58',
-            'SignatureValue': '877D3BAF8381F70E56638C3BC82580C5',
-            'shpparam1': 'Vasia',
-            'shpparam2': 'None',
+            'SignatureValue': '8F13FA6C7796357AD92520A3F3FA6ABE',
+            shp1: 'Vasia',
+            shp2: 'None',
         }).is_valid())
 
     def testEmptyFormValid(self):
         self.assertFalse(ResultURLForm().is_valid())
+
+    def test_legacy_shp_params_fallback(self):
+        """Приём callback с устаревшими именами shpparam1/shpparam2 (без Shp_)."""
+        from hashlib import md5
+        sig_str = '100:58:%s:shpparam1=None:shpparam2=None' % (PASSWORD2)
+        sig = md5(sig_str.encode('utf-8')).hexdigest().upper()
+        form = ResultURLForm({
+            'OutSum': '100',
+            'InvId': '58',
+            'SignatureValue': sig,
+            'shpparam1': 'None',
+            'shpparam2': 'None',
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.extra_params(), {'param1': 'None', 'param2': 'None'})
 
 
 class RobokassaFormPostDataTest(TestCase):
@@ -134,7 +150,7 @@ class RobokassaRecurringFormTest(TestCase):
             'param1': 'x',
             'param2': 'y',
         })
-        expected = '%s:50:100:%s:shpparam1=x:shpparam2=y' % (LOGIN, PASSWORD1)
+        expected = f'{LOGIN}:50:100:{PASSWORD1}:{SHP_PREFIX}param1=x:{SHP_PREFIX}param2=y'
         self.assertEqual(form._get_signature_string(), expected)
 
     def test_get_post_data(self):
@@ -153,25 +169,27 @@ class RobokassaRecurringFormTest(TestCase):
 
 class SuccessRedirectFormTest(DjangoTestCase):
     def test_valid_when_notification_exists(self):
+        shp1, shp2 = f'{SHP_PREFIX}param1', f'{SHP_PREFIX}param2'
         SuccessNotification.objects.create(InvId=99, OutSum='200')
         form = SuccessRedirectForm({
             'OutSum': '200',
             'InvId': '99',
             'Culture': 'ru',
-            'SignatureValue': 'C553D978960059ED79159F0E858A05F6',
-            'shpparam1': 'None',
-            'shpparam2': 'None',
+            'SignatureValue': 'ADD28753FF68B405ACD38986714ECEF3',
+            shp1: 'None',
+            shp2: 'None',
         })
         self.assertTrue(form.is_valid(), form.errors)
 
     def test_invalid_when_notification_missing(self):
+        shp1, shp2 = f'{SHP_PREFIX}param1', f'{SHP_PREFIX}param2'
         form = SuccessRedirectForm({
             'OutSum': '200',
             'InvId': '999',
             'Culture': 'ru',
-            'SignatureValue': '6F26047E0EF32E58DDF92C00619315E4',
-            'shpparam1': 'None',
-            'shpparam2': 'None',
+            'SignatureValue': 'D240937162EB1457FAFD8E476D3650EB',
+            shp1: 'None',
+            shp2: 'None',
         })
         self.assertFalse(form.is_valid())
         self.assertIn('__all__', form.errors)
@@ -179,12 +197,13 @@ class SuccessRedirectFormTest(DjangoTestCase):
 
 class FailRedirectFormTest(DjangoTestCase):
     def test_valid_with_required_fields(self):
+        shp1, shp2 = f'{SHP_PREFIX}param1', f'{SHP_PREFIX}param2'
         form = FailRedirectForm({
             'OutSum': '100',
             'InvId': '58',
             'Culture': 'ru',
-            'shpparam1': 'None',
-            'shpparam2': 'None',
+            shp1: 'None',
+            shp2: 'None',
         })
         self.assertTrue(form.is_valid(), form.errors)
 
@@ -210,7 +229,8 @@ class ViewsTest(DjangoTestCase):
     def test_receive_result_valid_post(self):
         inv_id = 77
         from hashlib import md5
-        sig_str = '100:77:%s:shpparam1=None:shpparam2=None' % (PASSWORD2)
+        shp1, shp2 = f'{SHP_PREFIX}param1', f'{SHP_PREFIX}param2'
+        sig_str = f'100:77:{PASSWORD2}:{shp1}=None:{shp2}=None'
         sig = md5(sig_str.encode('utf-8')).hexdigest().upper()
         received = []
 
@@ -223,8 +243,8 @@ class ViewsTest(DjangoTestCase):
                 'OutSum': '100',
                 'InvId': str(inv_id),
                 'SignatureValue': sig,
-                'shpparam1': 'None',
-                'shpparam2': 'None',
+                shp1: 'None',
+                shp2: 'None',
             })
             response = views.receive_result(request)
             self.assertEqual(response.status_code, 200)
@@ -238,12 +258,13 @@ class ViewsTest(DjangoTestCase):
             result_received.disconnect(handler)
 
     def test_receive_result_invalid_signature(self):
+        shp1, shp2 = f'{SHP_PREFIX}param1', f'{SHP_PREFIX}param2'
         request = self.factory.post('/', data={
             'OutSum': '100',
             'InvId': '58',
             'SignatureValue': '00000000000000000000000000000000',
-            'shpparam1': 'None',
-            'shpparam2': 'None',
+            shp1: 'None',
+            shp2: 'None',
         })
         response = views.receive_result(request)
         self.assertEqual(response.status_code, 200)
@@ -251,28 +272,30 @@ class ViewsTest(DjangoTestCase):
         self.assertEqual(SuccessNotification.objects.count(), 0)
 
     def test_success_view_valid(self):
+        shp1, shp2 = f'{SHP_PREFIX}param1', f'{SHP_PREFIX}param2'
         SuccessNotification.objects.create(InvId=10, OutSum='50')
         from hashlib import md5
-        sig_str = '50:10:%s:shpparam1=None:shpparam2=None' % (PASSWORD1)
+        sig_str = f'50:10:{PASSWORD1}:{shp1}=None:{shp2}=None'
         sig = md5(sig_str.encode('utf-8')).hexdigest().upper()
         request = self.factory.post('/', data={
             'OutSum': '50',
             'InvId': '10',
             'Culture': 'ru',
             'SignatureValue': sig,
-            'shpparam1': 'None',
-            'shpparam2': 'None',
+            shp1: 'None',
+            shp2: 'None',
         })
         response = views.success(request)
         self.assertEqual(response.status_code, 200)
 
     def test_fail_view_valid_form(self):
+        shp1, shp2 = f'{SHP_PREFIX}param1', f'{SHP_PREFIX}param2'
         request = self.factory.post('/', data={
             'OutSum': '100',
             'InvId': '58',
             'Culture': 'ru',
-            'shpparam1': 'None',
-            'shpparam2': 'None',
+            shp1: 'None',
+            shp2: 'None',
         })
         response = views.fail(request)
         self.assertEqual(response.status_code, 200)
