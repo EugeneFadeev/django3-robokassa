@@ -103,13 +103,13 @@ class RobokassaForm(BaseRobokassaForm):
     # Признак холда (true — поэтапная оплата)
     StepByStep = forms.CharField(max_length=10, required=False)
     # Доп. серверный callback
-    ResultUrl2 = forms.URLField(required=False)
+    ResultUrl2 = forms.URLField(required=False, assume_scheme='https')
     # Доп. адрес возврата при успехе
-    SuccessUrl2 = forms.URLField(required=False)
+    SuccessUrl2 = forms.URLField(required=False, assume_scheme='https')
     # Метод запроса к SuccessUrl2 (GET или POST)
     SuccessUrl2Method = forms.CharField(max_length=10, required=False)
     # Доп. адрес возврата при ошибке
-    FailUrl2 = forms.URLField(required=False)
+    FailUrl2 = forms.URLField(required=False, assume_scheme='https')
     # Метод запроса к FailUrl2 (GET или POST)
     FailUrl2Method = forms.CharField(max_length=10, required=False)
     # Токен сохранённой карты
